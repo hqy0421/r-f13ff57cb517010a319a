@@ -280,22 +280,43 @@ type SourceExport struct {
 	UpdatedAt        time.Time    `json:"updated_at"`
 }
 
+// Ref returns the full identity of the export held by this source.
+func (s SourceExport) Ref() SourceRef {
+	return SourceRef{ClusterID: s.Record.SourceCluster, ServiceUID: s.Record.ServiceUID, Epoch: s.Record.Epoch}
+}
+
 type Decision struct {
 	Key             ServiceKey          `json:"key"`
 	Revision        int64               `json:"revision"`
 	ActiveSources   []string            `json:"active_sources"`
+	ActiveRefs      []SourceRef         `json:"active_source_refs"`
 	RejectedSources map[string]string   `json:"rejected_sources"`
 	Ports           []PortContract      `json:"ports"`
 	Endpoints       []ProjectedEndpoint `json:"endpoints"`
+	ContractDigest  string              `json:"contract_digest"`
 	Reason          string              `json:"reason"`
 	CreatedAt       time.Time           `json:"created_at"`
 }
 
+// SourceRef is the full identity of one export that contributes to a
+// projection. The display name is deliberately absent: a name may be reused by
+// a new service UID, so ownership is always keyed by cluster and service UID.
+type SourceRef struct {
+	ClusterID  string `json:"cluster_id"`
+	ServiceUID string `json:"service_uid"`
+	Epoch      int64  `json:"epoch"`
+}
+
+func (r SourceRef) String() string {
+	return fmt.Sprintf("%s/%s/%d", r.ClusterID, r.ServiceUID, r.Epoch)
+}
+
 type ProjectedEndpoint struct {
-	UID                string   `json:"uid"`
-	Host               string   `json:"host"`
-	InstanceGeneration int64    `json:"instance_generation"`
-	Sources            []string `json:"sources"`
+	UID                string      `json:"uid"`
+	Host               string      `json:"host"`
+	InstanceGeneration int64       `json:"instance_generation"`
+	Sources            []string    `json:"sources"`
+	Refs               []SourceRef `json:"source_refs"`
 }
 
 type Import struct {
@@ -305,6 +326,8 @@ type Import struct {
 	Ports            []PortContract     `json:"ports"`
 	Endpoints        []ImportedEndpoint `json:"endpoints"`
 	Sources          []string           `json:"sources"`
+	SourceRefs       []SourceRef        `json:"source_refs"`
+	ContractDigest   string             `json:"contract_digest"`
 	CreatedAt        time.Time          `json:"created_at"`
 	UpdatedAt        time.Time          `json:"updated_at"`
 }
@@ -314,6 +337,7 @@ type ImportedEndpoint struct {
 	Host               string       `json:"host"`
 	InstanceGeneration int64        `json:"instance_generation"`
 	Sources            []string     `json:"sources"`
+	SourceRefs         []SourceRef  `json:"source_refs"`
 	Health             *ProbeResult `json:"health,omitempty"`
 }
 
@@ -398,6 +422,21 @@ func ContractsEqual(left, right []PortContract) bool {
 		}
 	}
 	return true
+}
+
+// ContractDigest is a stable fingerprint of the projected port contract. It is
+// computed from the canonical form only, so every consumer that projects the
+// same export reaches the same digest regardless of source arrival order,
+// priority configuration or process instance. Two consumers holding one export
+// must report an identical digest for the same decision.
+func ContractDigest(ports []PortContract) (string, error) {
+	canonical := CanonicalPorts(ports)
+	payload, err := json.Marshal(canonical)
+	if err != nil {
+		return "", fmt.Errorf("marshal contract digest payload: %w", err)
+	}
+	sum := sha256.Sum256(payload)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func validateID(label, value string) error {

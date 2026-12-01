@@ -140,6 +140,23 @@ func (s *Store) PutService(ctx context.Context, service Service) (Service, error
 		return Service{}, fmt.Errorf("begin service transaction: %w", err)
 	}
 	defer tx.Rollback()
+	// A display name is not an identity. If a different service UID currently
+	// owns this namespace/name, registering the new UID supersedes the old one
+	// instead of continuing its generation history. The old UID and its export
+	// head are removed so the new service starts a fresh epoch sequence; consumers
+	// learn about the replacement from the new UID's export, which claims the name
+	// ahead of the superseded one.
+	var previousUID string
+	err = tx.QueryRowContext(ctx, `SELECT uid FROM services WHERE cluster_id=? AND namespace=? AND name=?`,
+		service.ClusterID, service.Namespace, service.Name).Scan(&previousUID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return Service{}, fmt.Errorf("read name owner: %w", err)
+	}
+	if err == nil && previousUID != service.UID {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM services WHERE uid=?`, previousUID); err != nil {
+			return Service{}, fmt.Errorf("supersede previous service %q: %w", previousUID, err)
+		}
+	}
 	var currentGeneration, currentRevision int64
 	var createdText string
 	err = tx.QueryRowContext(ctx, `SELECT generation,revision,created_at FROM services WHERE uid=?`, service.UID).

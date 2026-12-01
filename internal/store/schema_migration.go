@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -159,6 +160,9 @@ func (s *Store) migrateLegacyV1(ctx context.Context) error {
 			record.Epoch, record.Generation, 0, recordJSON, digest, sequence, dbTime(now)); err != nil {
 			return fmt.Errorf("migrate legacy remote export: %w", err)
 		}
+		if err := claimNameTx(ctx, tx, record.SourceCluster, record.Namespace, record.Name, record.ServiceUID, sequence, now); err != nil {
+			return fmt.Errorf("claim migrated legacy name: %w", err)
+		}
 		keys[record.Key().String()] = record.Key()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO receipts(kind,source_cluster,service_uid,epoch,sequence,namespace,name,detail,created_at)
 			VALUES('legacy_migrated',?,?,?,?,?,?,?,?)`, record.SourceCluster, record.ServiceUID, record.Epoch, sequence,
@@ -225,6 +229,136 @@ func (s *Store) migrateV2ToV3(ctx context.Context) error {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit v2 migration: %w", err)
+	}
+	return nil
+}
+
+// migrateV3ToV4 adds the source-identity columns used to keep a recreated
+// service from continuing the projection of the service it replaced. Existing
+// rows are backfilled deterministically: the import summary digest is derived
+// from its stored port contract, and the incarnation ordering index needs no
+// data changes because received_sequence was already recorded per export.
+func (s *Store) migrateV3ToV4(ctx context.Context) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin v3 migration: %w", err)
+	}
+	defer tx.Rollback()
+	var importsTable int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='imports'`).Scan(&importsTable); err != nil {
+		return fmt.Errorf("detect imports table: %w", err)
+	}
+	if importsTable != 1 {
+		return fmt.Errorf("schema version 3 is missing imports")
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE imports ADD COLUMN source_refs_json TEXT NOT NULL DEFAULT '[]'`); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("add import source refs: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE imports ADD COLUMN contract_digest TEXT NOT NULL DEFAULT ''`); err != nil && !strings.Contains(err.Error(), "duplicate column name") {
+		return fmt.Errorf("add import contract digest: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS remote_exports_incarnation_idx ON remote_exports(source_cluster, namespace, name, received_sequence)`); err != nil {
+		return fmt.Errorf("index remote export incarnations: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS source_name_claims (
+		source_cluster TEXT NOT NULL,
+		namespace TEXT NOT NULL,
+		name TEXT NOT NULL,
+		service_uid TEXT NOT NULL,
+		claim_sequence INTEGER NOT NULL,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY(source_cluster, namespace, name),
+		CHECK(claim_sequence > 0)
+	)`); err != nil {
+		return fmt.Errorf("create name claims during v3 migration: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS source_name_supersessions (
+		source_cluster TEXT NOT NULL,
+		namespace TEXT NOT NULL,
+		name TEXT NOT NULL,
+		service_uid TEXT NOT NULL,
+		superseded_sequence INTEGER NOT NULL,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY(source_cluster, namespace, name, service_uid)
+	)`); err != nil {
+		return fmt.Errorf("create supersessions during v3 migration: %w", err)
+	}
+	// Backfill one claim per display name in each source cluster using the export
+	// that most recently arrived. The pre-v4 code silently collapsed sources by
+	// cluster, so this preserves its behavior for existing data while making the
+	// chosen incarnation explicit going forward.
+	claimRows, err := tx.QueryContext(ctx, `SELECT source_cluster,namespace,name,service_uid,received_sequence
+		FROM remote_exports r WHERE withdrawn=0 AND received_sequence=(
+			SELECT MAX(received_sequence) FROM remote_exports x
+			WHERE x.source_cluster=r.source_cluster AND x.namespace=r.namespace AND x.name=r.name AND x.withdrawn=0)`)
+	if err != nil {
+		return fmt.Errorf("read name claims for backfill: %w", err)
+	}
+	type claimRow struct {
+		source, namespace, name, service string
+		sequence                         int64
+	}
+	var claims []claimRow
+	for claimRows.Next() {
+		var row claimRow
+		if err := claimRows.Scan(&row.source, &row.namespace, &row.name, &row.service, &row.sequence); err != nil {
+			claimRows.Close()
+			return fmt.Errorf("scan name claim for backfill: %w", err)
+		}
+		claims = append(claims, row)
+	}
+	if err := claimRows.Close(); err != nil {
+		return fmt.Errorf("close name claim rows: %w", err)
+	}
+	if err := claimRows.Err(); err != nil {
+		return fmt.Errorf("iterate name claims for backfill: %w", err)
+	}
+	for _, row := range claims {
+		if err := claimNameTx(ctx, tx, row.source, row.namespace, row.name, row.service, row.sequence, time.Now().UTC()); err != nil {
+			return fmt.Errorf("backfill name claim: %w", err)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id,ports_json FROM imports`)
+	if err != nil {
+		return fmt.Errorf("read imports for digest backfill: %w", err)
+	}
+	type importRow struct {
+		id      string
+		portsJS string
+	}
+	var pending []importRow
+	for rows.Next() {
+		var row importRow
+		if err := rows.Scan(&row.id, &row.portsJS); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan import for digest backfill: %w", err)
+		}
+		pending = append(pending, row)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close import backfill rows: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate imports for digest backfill: %w", err)
+	}
+	for _, row := range pending {
+		var ports []PortContract
+		if err := unmarshalJSON(row.portsJS, &ports); err != nil {
+			return err
+		}
+		digest, err := ContractDigest(ports)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE imports SET contract_digest=? WHERE id=?`, digest, row.id); err != nil {
+			return fmt.Errorf("backfill import contract digest: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version=4`); err != nil {
+		return fmt.Errorf("set schema version 4: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit v3 migration: %w", err)
 	}
 	return nil
 }

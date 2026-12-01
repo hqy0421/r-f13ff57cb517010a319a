@@ -46,7 +46,7 @@ func (a *Auditor) Run(ctx context.Context) (Report, error) {
 	defer tx.Rollback()
 	checks := []func(context.Context, *sql.Tx) ([]Finding, error){
 		checkOutboxWatermarks, checkInboxWatermarks, checkImportSources, checkOrphanEndpointSources,
-		checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts,
+		checkSourceClaims, checkDecisionHeads, checkRemoteExportDigests, checkProbeOwnership, checkReceipts,
 	}
 	for _, check := range checks {
 		findings, err := check(ctx, tx)
@@ -152,9 +152,17 @@ func checkImportSources(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
 }
 
 func checkOrphanEndpointSources(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
+	// An endpoint reference is valid only if it points at the incarnation that
+	// currently claims the display name in its source cluster. A reference to a
+	// superseded service UID (a recreated service's predecessor) is stale even if
+	// the old row is still present and its epoch is numerically current.
 	rows, err := tx.QueryContext(ctx, `SELECT es.import_id,es.endpoint_uid,es.source_cluster,es.service_uid,es.export_epoch
-		FROM endpoint_sources es LEFT JOIN remote_exports r ON r.source_cluster=es.source_cluster AND r.service_uid=es.service_uid
-		WHERE r.service_uid IS NULL OR r.withdrawn=1 OR r.epoch<>es.export_epoch`)
+		FROM endpoint_sources es
+		LEFT JOIN remote_exports r ON r.source_cluster=es.source_cluster AND r.service_uid=es.service_uid
+		LEFT JOIN source_name_claims c ON c.source_cluster=es.source_cluster
+			AND c.namespace=r.namespace AND c.name=r.name
+		WHERE r.service_uid IS NULL OR r.withdrawn=1 OR r.epoch<>es.export_epoch
+			OR c.service_uid IS NULL OR c.service_uid<>es.service_uid`)
 	if err != nil {
 		return nil, fmt.Errorf("audit endpoint sources: %w", err)
 	}
@@ -166,7 +174,36 @@ func checkOrphanEndpointSources(ctx context.Context, tx *sql.Tx) ([]Finding, err
 		if err := rows.Scan(&importID, &endpoint, &source, &service, &epoch); err != nil {
 			return nil, err
 		}
-		findings = append(findings, Finding{Code: "STALE_ENDPOINT_SOURCE", Severity: SeverityError, Object: importID + "/" + endpoint, Detail: fmt.Sprintf("source %s/%s epoch %d is absent, withdrawn, or superseded", source, service, epoch)})
+		findings = append(findings, Finding{Code: "STALE_ENDPOINT_SOURCE", Severity: SeverityError, Object: importID + "/" + endpoint, Detail: fmt.Sprintf("source %s/%s epoch %d is absent, withdrawn, or superseded by another incarnation", source, service, epoch)})
+	}
+	return findings, rows.Err()
+}
+
+// checkSourceClaims verifies that each source cluster claims at most one live
+// service UID per display name and that every claim points at a real export.
+func checkSourceClaims(ctx context.Context, tx *sql.Tx) ([]Finding, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT c.source_cluster,c.namespace,c.name,c.service_uid,c.claim_sequence,
+		COALESCE(r.epoch,0),COALESCE(r.withdrawn,1)
+		FROM source_name_claims c
+		LEFT JOIN remote_exports r ON r.source_cluster=c.source_cluster AND r.service_uid=c.service_uid`)
+	if err != nil {
+		return nil, fmt.Errorf("audit source claims: %w", err)
+	}
+	defer rows.Close()
+	var findings []Finding
+	for rows.Next() {
+		var source, namespace, name, service string
+		var claimSeq, epoch, withdrawn int64
+		if err := rows.Scan(&source, &namespace, &name, &service, &claimSeq, &epoch, &withdrawn); err != nil {
+			return nil, err
+		}
+		object := source + "/" + namespace + "/" + name
+		if epoch == 0 {
+			findings = append(findings, Finding{Code: "CLAIM_WITHOUT_EXPORT", Severity: SeverityError, Object: object, Detail: fmt.Sprintf("claim names service %s with no export", service)})
+		}
+		if claimSeq <= 0 {
+			findings = append(findings, Finding{Code: "CLAIM_SEQUENCE", Severity: SeverityError, Object: object, Detail: "claim sequence must be positive"})
+		}
 	}
 	return findings, rows.Err()
 }

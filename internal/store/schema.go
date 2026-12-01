@@ -14,7 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const currentSchemaVersion = 3
+const currentSchemaVersion = 4
 
 type Store struct {
 	db        *sql.DB
@@ -130,6 +130,12 @@ func (s *Store) migrate(ctx context.Context) error {
 	}
 	if version == 2 {
 		if err := s.migrateV2ToV3(ctx); err != nil {
+			return err
+		}
+		version = 3
+	}
+	if version == 3 {
+		if err := s.migrateV3ToV4(ctx); err != nil {
 			return err
 		}
 	}
@@ -258,6 +264,26 @@ var currentSchemaStatements = []string{
 		CHECK(received_sequence > 0)
 	)`,
 	`CREATE INDEX IF NOT EXISTS remote_exports_key_idx ON remote_exports(namespace, name, withdrawn, source_cluster)`,
+	`CREATE INDEX IF NOT EXISTS remote_exports_incarnation_idx ON remote_exports(source_cluster, namespace, name, received_sequence)`,
+	`CREATE TABLE IF NOT EXISTS source_name_claims (
+		source_cluster TEXT NOT NULL,
+		namespace TEXT NOT NULL,
+		name TEXT NOT NULL,
+		service_uid TEXT NOT NULL,
+		claim_sequence INTEGER NOT NULL,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY(source_cluster, namespace, name),
+		CHECK(claim_sequence > 0)
+	)`,
+	`CREATE TABLE IF NOT EXISTS source_name_supersessions (
+		source_cluster TEXT NOT NULL,
+		namespace TEXT NOT NULL,
+		name TEXT NOT NULL,
+		service_uid TEXT NOT NULL,
+		superseded_sequence INTEGER NOT NULL,
+		updated_at TEXT NOT NULL,
+		PRIMARY KEY(source_cluster, namespace, name, service_uid)
+	)`,
 	`CREATE TABLE IF NOT EXISTS decisions (
 		namespace TEXT NOT NULL,
 		name TEXT NOT NULL,
@@ -279,6 +305,8 @@ var currentSchemaStatements = []string{
 		decision_revision INTEGER NOT NULL,
 		ports_json TEXT NOT NULL,
 		sources_json TEXT NOT NULL,
+		source_refs_json TEXT NOT NULL DEFAULT '[]',
+		contract_digest TEXT NOT NULL DEFAULT '',
 		created_at TEXT NOT NULL,
 		updated_at TEXT NOT NULL,
 		UNIQUE(namespace, name)

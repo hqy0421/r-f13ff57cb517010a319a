@@ -13,10 +13,10 @@ func (s *Store) Import(ctx context.Context, key ServiceKey) (Import, error) {
 		return Import{}, err
 	}
 	var imported Import
-	var portsJSON, sourcesJSON, createdText, updatedText string
-	err := s.db.QueryRowContext(ctx, `SELECT id,namespace,name,decision_revision,ports_json,sources_json,created_at,updated_at
+	var portsJSON, sourcesJSON, refsJSON, createdText, updatedText string
+	err := s.db.QueryRowContext(ctx, `SELECT id,namespace,name,decision_revision,ports_json,sources_json,COALESCE(source_refs_json,'[]'),COALESCE(contract_digest,''),created_at,updated_at
 		FROM imports WHERE namespace=? AND name=?`, key.Namespace, key.Name).Scan(&imported.ID, &imported.Key.Namespace,
-		&imported.Key.Name, &imported.DecisionRevision, &portsJSON, &sourcesJSON, &createdText, &updatedText)
+		&imported.Key.Name, &imported.DecisionRevision, &portsJSON, &sourcesJSON, &refsJSON, &imported.ContractDigest, &createdText, &updatedText)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Import{}, ErrNotFound
 	}
@@ -27,6 +27,9 @@ func (s *Store) Import(ctx context.Context, key ServiceKey) (Import, error) {
 		return Import{}, err
 	}
 	if err := unmarshalJSON(sourcesJSON, &imported.Sources); err != nil {
+		return Import{}, err
+	}
+	if err := unmarshalJSON(refsJSON, &imported.SourceRefs); err != nil {
 		return Import{}, err
 	}
 	imported.CreatedAt, err = parseDBTime(createdText)
@@ -57,17 +60,18 @@ func (s *Store) Import(ctx context.Context, key ServiceKey) (Import, error) {
 		return Import{}, fmt.Errorf("iterate import endpoints: %w", err)
 	}
 	for _, endpoint := range endpoints {
-		sourceRows, err := s.db.QueryContext(ctx, `SELECT source_cluster FROM endpoint_sources WHERE import_id=? AND endpoint_uid=? ORDER BY source_cluster`, imported.ID, endpoint.UID)
+		sourceRows, err := s.db.QueryContext(ctx, `SELECT source_cluster,service_uid,export_epoch FROM endpoint_sources WHERE import_id=? AND endpoint_uid=? ORDER BY source_cluster,service_uid,export_epoch`, imported.ID, endpoint.UID)
 		if err != nil {
 			return Import{}, fmt.Errorf("read endpoint sources: %w", err)
 		}
 		for sourceRows.Next() {
-			var source string
-			if err := sourceRows.Scan(&source); err != nil {
+			var ref SourceRef
+			if err := sourceRows.Scan(&ref.ClusterID, &ref.ServiceUID, &ref.Epoch); err != nil {
 				sourceRows.Close()
 				return Import{}, err
 			}
-			endpoint.Sources = append(endpoint.Sources, source)
+			endpoint.Sources = append(endpoint.Sources, ref.ClusterID)
+			endpoint.SourceRefs = append(endpoint.SourceRefs, ref)
 		}
 		if err := sourceRows.Close(); err != nil {
 			return Import{}, err
